@@ -37,6 +37,7 @@ Zero-source-storage, zero-GitHub-credential, redacted-stdout build orchestration
 - `.github/workflows/build-funapp.yml` — Isolated mobile Flutter (Android + iOS) workflow
 - `.github/workflows/build-syncdo.yml` — Isolated desktop Electron (macOS + Windows) workflow
 - `dispatch.py` — Local manifest builder, 5-min URL presigner, COS STS issuer, and encrypted dispatcher
+- `fetch_private_log.py` — Local helper to locate, download, decompress, and filter `private.log.gz` from private COS by `run_id`
 - `scripts/run_isolated.sh` — Stage wrapper enforcing `set +x` and `$RUNNER_TEMP/private.log` redirection
 - `scripts/crypto_envelope.py` — Zero-dependency Encrypt-then-MAC (`AES-256-CBC` + `HMAC-SHA256`) envelope
 - `scripts/hydrate_workspace.py` — Runner-side workspace unpacker & local `path:` dependency rewriter
@@ -88,3 +89,18 @@ python3 dispatch.py \
 ```
 
 When Required Reviewer approval may take longer than 5 minutes, switch `--source-mode cos-snapshot` (`--presign-ttl 3600`) to stage a one-time AES-256 encrypted source bundle in private COS.
+
+## Inspecting Redacted Private Build Logs
+
+Fetch and decompress `private.log.gz` directly from private COS (reads `COS_*` env vars or `~/.cos.yaml`):
+
+```bash
+# View full private log for a specific GitHub Actions run_id
+python3 fetch_private_log.py 12345678901
+
+# Auto-fetch the latest run in PUBLIC_CI_REPO, showing only the execute_build stage
+python3 fetch_private_log.py --latest --stage execute_build
+
+# Filter error lines with context and save 0600 decompressed logs under /tmp/ci-private-logs/<run_id>/
+python3 fetch_private_log.py 12345678901 --grep "ERROR|Exception|failed" -C 4 --save
+```
