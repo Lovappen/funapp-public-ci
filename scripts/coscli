@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Pure-Python `coscli` compatible CLI wrapper backed by `upload_cos.CosHttpClient`.
+
+Eliminates unverified remote binary downloads on CI runners while supporting
+`cp` (upload & download), `ls` (`--include`), and `rm` with full Tencent Cloud
+COS STS `sessiontoken` support via `~/.cos.yaml` or `CI_RUNTIME_COS_JSON`.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from upload_cos import CosHttpClient, load_runtime_cos_credentials  # noqa: E402
+
+
+def _load_creds() -> tuple[str, str, str, str, str]:
+    bucket, region, sid, skey, token = load_runtime_cos_credentials()
+    if sid and skey and region:
+        return bucket, region, sid, skey, token
+    cos_yaml = Path.home() / ".cos.yaml"
+    if cos_yaml.is_file():
+        txt = cos_yaml.read_text(encoding="utf-8", errors="ignore")
+        sid = sid or (re.search(r"secretid:\s*(\S+)", txt) or [None, ""])[1]
+        skey = skey or (re.search(r"secretkey:\s*(\S+)", txt) or [None, ""])[1]
+        token_m = re.search(r"sessiontoken:\s*(\S*)", txt)
+        if token_m and not token:
+            token = token_m.group(1).strip('"\'')
+        bucket = bucket or (re.search(r"-\s*name:\s*(\S+)", txt) or [None, ""])[1]
+        region = region or (re.search(r"region:\s*(\S+)", txt) or [None, "ap-guangzhou"])[1]
+    return bucket, region or "ap-guangzhou", sid, skey, token
+
+
+def _parse_cos_uri(uri: str, fallback_bucket: str) -> tuple[str, str]:
+    rest = uri[len("cos://") :]
+    parts = rest.split("/", 1)
+    bkt = parts[0] or fallback_bucket
+    key = parts[1] if len(parts) > 1 else ""
+    if bkt == "bucket-production" and fallback_bucket:
+        bkt = fallback_bucket
+    return bkt, key
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args:
+        print("Usage: coscli <cp|ls|rm> ...", file=sys.stderr)
+        return 64
+
+    subcmd = args[0]
+    fallback_bucket, region, sid, skey, token = _load_creds()
+    if not (sid and skey):
+        print("Missing COS credentials.", file=sys.stderr)
+        return 1
+
+    if subcmd == "cp" and len(args) >= 3:
+        src, dst = args[1], args[2]
+        if src.startswith("cos://"):
+            bkt, key = _parse_cos_uri(src, fallback_bucket)
+            client = CosHttpClient(bkt, region, sid, skey, token)
+            _, _, data = client._request("GET", key)
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_bytes(data)
+            return 0
+        if dst.startswith("cos://"):
+            bkt, key = _parse_cos_uri(dst, fallback_bucket)
+            client = CosHttpClient(bkt, region, sid, skey, token)
+            client.upload_file(Path(src), key)
+            return 0
+
+    if subcmd == "rm" and len(args) >= 2:
+        bkt, key = _parse_cos_uri(args[1], fallback_bucket)
+        client = CosHttpClient(bkt, region, sid, skey, token)
+        client._request("DELETE", key)
+        return 0
+
+    if subcmd == "ls" and len(args) >= 2:
+        bkt, prefix = _parse_cos_uri(args[1], fallback_bucket)
+        include_pat = "*"
+        if "--include" in args:
+            idx = args.index("--include")
+            if idx + 1 < len(args):
+                include_pat = args[idx + 1]
+        client = CosHttpClient(bkt, region, sid, skey, token)
+        _, _, xml_bytes = client._request("GET", "", query={"prefix": prefix})
+        root = ET.fromstring(xml_bytes)
+        ns = root.tag.split("}")[0] + "}" if root.tag.startswith("{") else ""
+        for contents in root.findall(f"{ns}Contents"):
+            key_el = contents.find(f"{ns}Key")
+            if key_el is not None and key_el.text:
+                name = key_el.text.rsplit("/", 1)[-1]
+                if fnmatch.fnmatch(name, include_pat):
+                    print(key_el.text)
+        return 0
+
+    print(f"Unsupported coscli invocation: {args}", file=sys.stderr)
+    return 64
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

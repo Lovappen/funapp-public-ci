@@ -1,0 +1,281 @@
+name: build-funapp
+
+"on":
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Target mobile platform"
+        required: true
+        default: "android"
+        type: choice
+        options:
+          - "android"
+          - "ios"
+      runner_os:
+        description: "Runner OS for Android builds (iOS always runs on macos-26)"
+        required: false
+        default: "macos-26"
+        type: choice
+        options:
+          - "macos-26"
+          - "ubuntu-latest"
+      payload_enc:
+        description: "Authenticated encrypted dispatch manifest from dispatch.py"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  build:
+    name: isolated-mobile-build
+    runs-on: ${{ inputs.platform == 'ios' && 'macos-26' || inputs.runner_os || 'macos-26' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.fork == false &&
+      runner.debug == ''
+    environment:
+      name: production-signing
+    timeout-minutes: 60
+    steps:
+      - name: Enforce security guardrails
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_REF: ${{ github.ref }}
+          IS_FORK: ${{ github.event.repository.fork }}
+          RUNNER_DBG: ${{ github.event_name != '' && runner.debug || '' }}
+        run: |
+          set +x
+          set -euo pipefail
+          [[ "$EVENT_NAME" == "workflow_dispatch" ]]
+          [[ "$TARGET_REF" == "refs/heads/main" ]]
+          [[ "$IS_FORK" == "false" ]]
+          [[ -z "${RUNNER_DEBUG:-}" && "${ACTIONS_STEP_DEBUG:-}" != "true" && "${ACTIONS_RUNNER_DEBUG:-}" != "true" ]]
+          echo "[GUARD] verified (ref=main, fork=false, debug=off)"
+
+      - name: Checkout public orchestration scripts
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Stage orchestration toolkit outside workspace
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/ci-toolkit"
+          cp -R scripts "$RUNNER_TEMP/ci-toolkit/"
+          chmod +x "$RUNNER_TEMP/ci-toolkit/scripts/"*.sh "$RUNNER_TEMP/ci-toolkit/scripts/"*.py "$RUNNER_TEMP/ci-toolkit/scripts/coscli"
+
+      - name: Set up Xcode (iOS)
+        if: ${{ inputs.platform == 'ios' }}
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.0"
+
+      - name: Set up JDK 17 (Android)
+        if: ${{ inputs.platform == 'android' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Ruby 3.3
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Set up Flutter & Dart toolchain
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.35.7"
+          channel: "stable"
+
+      - name: Hydrate ephemeral workspace & dependencies
+        env:
+          DISPATCH_PAYLOAD: ${{ inputs.payload_enc }}
+          DISPATCH_PAYLOAD_KEY: ${{ secrets.DISPATCH_PAYLOAD_KEY }}
+        run: |
+          set +x
+          bash "$RUNNER_TEMP/ci-toolkit/scripts/run_isolated.sh" hydrate_workspace -- \
+            python3 "$RUNNER_TEMP/ci-toolkit/scripts/hydrate_workspace.py"
+
+      - name: Provision FVM & ephemeral signing credentials
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          FVM_VERSION: "3.2.1"
+          APP_STORE_CN_JSON_B64: ${{ secrets.APP_STORE_CN_JSON_B64 }}
+          APP_STORE_GLO_JSON_B64: ${{ secrets.APP_STORE_GLO_JSON_B64 }}
+          TFI_JKS_BASE64: ${{ secrets.TFI_JKS_BASE64 }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_B64: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_B64 }}
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+        run: |
+          set +x
+          bash "$RUNNER_TEMP/ci-toolkit/scripts/run_isolated.sh" setup_toolchains -- bash -c '
+            set +x
+            set -euo pipefail
+            umask 077
+            source "$RUNNER_TEMP/work/runtime.env"
+
+            dart pub global activate fvm "$FVM_VERSION"
+            export PATH="$HOME/.pub-cache/bin:$RUNNER_TEMP/ci-toolkit/scripts:$PATH"
+            cd "$HYDRATED_REPO_DIR"
+            fvm install
+
+            EFF_SID="$COS_SECRET_ID"
+            EFF_SKEY="$COS_SECRET_KEY"
+            EFF_TOKEN=""
+            EFF_BUCKET="${COS_BUCKET#cos://}"
+            EFF_REGION="${COS_REGION:-ap-guangzhou}"
+            if [[ -f "$RUNNER_TEMP/work/runtime_cos.json" ]]; then
+              EFF_SID="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_id\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              EFF_SKEY="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_key\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              EFF_TOKEN="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(\"session_token\",\"\"))" "$RUNNER_TEMP/work/runtime_cos.json")"
+              EFF_BUCKET="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"bucket\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              EFF_REGION="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"region\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+            fi
+
+            if [[ -n "$EFF_SID" && -n "$EFF_SKEY" && -n "$EFF_BUCKET" ]]; then
+              cat > "$HOME/.cos.yaml" <<COSEOF
+          cos:
+            base:
+              protocol: https
+              secretid: ${EFF_SID}
+              secretkey: ${EFF_SKEY}
+              sessiontoken: ${EFF_TOKEN}
+            buckets:
+              - name: ${EFF_BUCKET}
+                alias: bucket-production
+                region: ${EFF_REGION}
+                endpoint: ""
+                ofs: false
+          COSEOF
+              chmod 600 "$HOME/.cos.yaml"
+            fi
+
+            if [[ "$PLATFORM" == "ios" ]]; then
+              mkdir -p "$HYDRATED_REPO_DIR/fastlane"
+              if [[ -n "$APP_STORE_CN_JSON_B64" ]]; then
+                printf "%s" "$APP_STORE_CN_JSON_B64" | base64 --decode > "$HYDRATED_REPO_DIR/fastlane/key-cn.json"
+                chmod 600 "$HYDRATED_REPO_DIR/fastlane/key-cn.json"
+              fi
+              if [[ -n "$APP_STORE_GLO_JSON_B64" ]]; then
+                printf "%s" "$APP_STORE_GLO_JSON_B64" | base64 --decode > "$HYDRATED_REPO_DIR/fastlane/key-glo.json"
+                chmod 600 "$HYDRATED_REPO_DIR/fastlane/key-glo.json"
+              fi
+            else
+              sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+              sdkmanager="$(find "$sdk_root/cmdline-tools" -path "*/bin/sdkmanager" -print -quit 2>/dev/null || true)"
+              if [[ -n "$sdkmanager" && -x "$sdkmanager" ]]; then
+                yes | "$sdkmanager" --sdk_root="$sdk_root" "ndk;23.1.7779620" || true
+              fi
+
+              if [[ -n "$TFI_JKS_BASE64" ]]; then
+                printf "%s" "$TFI_JKS_BASE64" | base64 --decode > "$HYDRATED_REPO_DIR/meta.jks"
+                chmod 600 "$HYDRATED_REPO_DIR/meta.jks"
+              fi
+              if [[ -n "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_B64" ]]; then
+                mkdir -p "$HYDRATED_REPO_DIR/fastlane"
+                printf "%s" "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_B64" | base64 --decode > "$HYDRATED_REPO_DIR/fastlane/play-store-credentials.json"
+                chmod 600 "$HYDRATED_REPO_DIR/fastlane/play-store-credentials.json"
+              fi
+            fi
+          '
+
+      - name: Execute isolated build & direct private distribution
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_KEYCHAIN_PASSWORD: ${{ secrets.MATCH_KEYCHAIN_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PGYER_API_KEY: ${{ secrets.PGYER_API_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          CDN_BASE_URL: ${{ secrets.CDN_BASE_URL }}
+          WECOM_WEBHOOK_KEY: ${{ secrets.WECOM_WEBHOOK_KEY }}
+          CI_RUNTIME_COS_JSON: ${{ runner.temp }}/work/runtime_cos.json
+        run: |
+          set +x
+          bash "$RUNNER_TEMP/ci-toolkit/scripts/run_isolated.sh" execute_build -- bash -c '
+            set +x
+            set -euo pipefail
+            source "$RUNNER_TEMP/work/runtime.env"
+            export PATH="$RUNNER_TEMP/ci-toolkit/scripts:$HOME/.pub-cache/bin:$PATH"
+            export FVM_BIN="$HOME/.pub-cache/bin/fvm"
+            export CI=true
+            export BUILD_FOR_IOS="$([[ "$PLATFORM" == "ios" ]] && echo 1 || echo "")"
+            sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+            if [[ -d "$sdk_root/ndk/23.1.7779620" ]]; then
+              export ANDROID_NDK_HOME="$sdk_root/ndk/23.1.7779620"
+              export ANDROID_NDK_ROOT="$sdk_root/ndk/23.1.7779620"
+            fi
+            if [[ -z "${MATCH_KEYCHAIN_PASSWORD:-}" ]]; then
+              export MATCH_KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+            fi
+            if [[ -n "${COS_BUCKET:-}" && "${COS_BUCKET}" != cos://* ]]; then
+              export COS_BUCKET="cos://${COS_BUCKET}"
+            fi
+            if [[ -f "$RUNNER_TEMP/work/runtime_cos.json" && -z "${COS_BUCKET:-}" ]]; then
+              BUCKET_FROM_STS="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"bucket\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_BUCKET="cos://${BUCKET_FROM_STS}"
+            fi
+
+            cd "$HYDRATED_REPO_DIR"
+            gem install bundler:2.7.2 --no-document
+            bundle _2.7.2_ install --jobs 4 --retry 3
+            bundle _2.7.2_ exec fastlane "$PLATFORM" "$TARGET_LANE"
+          '
+
+      - name: Upload redacted private build log to private COS
+        if: always()
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          CI_RUNTIME_COS_JSON: ${{ runner.temp }}/work/runtime_cos.json
+        run: |
+          set +x
+          RUN_DATE="$(date -u +%Y-%m-%d)"
+          python3 "$RUNNER_TEMP/ci-toolkit/scripts/upload_cos.py" \
+            --quiet-public \
+            --prefix "ci-logs/mobile/${RUN_DATE}" \
+            --gzip-log "$RUNNER_TEMP/private.log" \
+            --remote-name "run-${GITHUB_RUN_ID}-attempt-${GITHUB_RUN_ATTEMPT}-${PLATFORM}.log.gz" || true
+
+      - name: Destroy ephemeral workspace, keychains & credentials
+        if: always()
+        run: |
+          set +x
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            security list-keychains -d user -s login.keychain-db 2>/dev/null || true
+            for kc in \
+              "$HOME/Library/Keychains/fastlane_tmp_keychain" \
+              "$HOME/Library/Keychains/fastlane_tmp_keychain-db" \
+              "$RUNNER_TEMP"/*.keychain \
+              "$RUNNER_TEMP"/*.keychain-db; do
+              [[ -e "$kc" ]] && security delete-keychain "$kc" 2>/dev/null || rm -f "$kc" || true
+            done
+            rm -rf "$HOME/Library/MobileDevice/Provisioning Profiles/"* 2>/dev/null || true
+            rm -rf "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"* 2>/dev/null || true
+          fi
+
+          rm -f "$HOME/.cos.yaml" || true
+          rm -rf "$HOME/.ssh" || true
+          rm -rf "$HOME/.pub-cache/git" || true
+          if [[ -n "${GITHUB_WORKSPACE:-}" && -d "$GITHUB_WORKSPACE" ]]; then
+            find "$GITHUB_WORKSPACE" -maxdepth 4 \( -name "*.jks" -o -name "*.p12" -o -name "*.p8" -o -name "key-*.json" \) -delete 2>/dev/null || true
+            rm -rf "${GITHUB_WORKSPACE:?}/"* "${GITHUB_WORKSPACE:?}"/.[!.]* 2>/dev/null || true
+          fi
+          if [[ -n "${RUNNER_TEMP:-}" && -d "$RUNNER_TEMP" ]]; then
+            find "$RUNNER_TEMP" -maxdepth 5 -name "meta.jks" -delete 2>/dev/null || true
+            rm -rf "${RUNNER_TEMP:?}/"* "${RUNNER_TEMP:?}"/.[!.]* 2>/dev/null || true
+          fi
+          echo "[CLEANUP] sanitized runner temp, keychains, cos config, jks, and ssh state"

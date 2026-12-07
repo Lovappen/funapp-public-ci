@@ -1,0 +1,309 @@
+name: build-syncdo
+
+"on":
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Target desktop platform"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - "macos"
+          - "windows"
+          - "all"
+      payload_enc:
+        description: "Authenticated encrypted dispatch manifest from dispatch.py"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  build-macos:
+    name: isolated-desktop-macos
+    runs-on: macos-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.fork == false &&
+      runner.debug == '' &&
+      (inputs.platform == 'macos' || inputs.platform == 'all')
+    environment:
+      name: production-signing
+    timeout-minutes: 45
+    steps:
+      - name: Enforce security guardrails
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_REF: ${{ github.ref }}
+          IS_FORK: ${{ github.event.repository.fork }}
+          RUNNER_DBG: ${{ runner.debug }}
+        run: |
+          set +x
+          set -euo pipefail
+          [[ "$EVENT_NAME" == "workflow_dispatch" ]]
+          [[ "$TARGET_REF" == "refs/heads/main" ]]
+          [[ "$IS_FORK" == "false" ]]
+          [[ -z "$RUNNER_DBG" && "${ACTIONS_STEP_DEBUG:-}" != "true" && "${ACTIONS_RUNNER_DEBUG:-}" != "true" ]]
+          echo "[GUARD] verified (ref=main, fork=false, debug=off)"
+
+      - name: Checkout public orchestration scripts
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Stage orchestration toolkit
+        run: |
+          set +x
+          umask 077
+          mkdir -p "$RUNNER_TEMP/ci-toolkit"
+          cp -R scripts "$RUNNER_TEMP/ci-toolkit/"
+          chmod +x "$RUNNER_TEMP/ci-toolkit/scripts/"*.sh "$RUNNER_TEMP/ci-toolkit/scripts/"*.py
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Hydrate ephemeral workspace
+        env:
+          DISPATCH_PAYLOAD: ${{ inputs.payload_enc }}
+          DISPATCH_PAYLOAD_KEY: ${{ secrets.DISPATCH_PAYLOAD_KEY }}
+        run: |
+          set +x
+          bash "$RUNNER_TEMP/ci-toolkit/scripts/run_isolated.sh" hydrate_workspace -- \
+            python3 "$RUNNER_TEMP/ci-toolkit/scripts/hydrate_workspace.py"
+
+      - name: Build, sign, notarize & push macOS DMG to private COS
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SYNCDO_BLE_PRODUCT_SECRETS_B64: ${{ secrets.SYNCDO_BLE_PRODUCT_SECRETS_B64 }}
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          COS_PUBLIC_BASE_URL: ${{ secrets.COS_PUBLIC_BASE_URL }}
+          WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+        run: |
+          set +x
+          bash "$RUNNER_TEMP/ci-toolkit/scripts/run_isolated.sh" execute_macos_build -- bash -c '
+            set +x
+            set -euo pipefail
+            umask 077
+            source "$RUNNER_TEMP/work/runtime.env"
+
+            if [[ -f "$RUNNER_TEMP/work/runtime_cos.json" ]]; then
+              export COS_SECRET_ID="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_id\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_SECRET_KEY="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_key\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_SESSION_TOKEN="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(\"session_token\",\"\"))" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_BUCKET="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"bucket\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_REGION="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"region\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+            fi
+            export COS_BUCKET="${COS_BUCKET#cos://}"
+            [[ -n "${COS_PREFIX_OVERRIDE:-}" ]] && export COS_PREFIX="$COS_PREFIX_OVERRIDE"
+
+            if [[ -n "${SYNCDO_BLE_PRODUCT_SECRETS_B64:-}" ]]; then
+              printf "%s" "$SYNCDO_BLE_PRODUCT_SECRETS_B64" | base64 --decode > "$RUNNER_TEMP/ble-secrets.json"
+              chmod 600 "$RUNNER_TEMP/ble-secrets.json"
+              export SYNCDO_BLE_PRODUCT_SECRETS_FILE="$RUNNER_TEMP/ble-secrets.json"
+            fi
+
+            CERTIFICATE_PATH="$RUNNER_TEMP/developer-id.p12"
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+
+            printf "%s" "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERTIFICATE_PATH"
+            chmod 600 "$CERTIFICATE_PATH"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security import "$CERTIFICATE_PATH" \
+              -P "$MACOS_CERTIFICATE_PASSWORD" \
+              -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            rm -f "$CERTIFICATE_PATH"
+
+            cd "$HYDRATED_REPO_DIR"
+            npm ci
+            npm run lint
+            npm test
+            export CSC_IDENTITY_AUTO_DISCOVERY=true
+            bash scripts/build-and-upload-cos.sh mac
+          '
+
+      - name: Upload redacted private build log to private COS
+        if: always()
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          CI_RUNTIME_COS_JSON: ${{ runner.temp }}/work/runtime_cos.json
+        run: |
+          set +x
+          RUN_DATE="$(date -u +%Y-%m-%d)"
+          python3 "$RUNNER_TEMP/ci-toolkit/scripts/upload_cos.py" \
+            --quiet-public \
+            --prefix "ci-logs/desktop/${RUN_DATE}" \
+            --gzip-log "$RUNNER_TEMP/private.log" \
+            --remote-name "run-${GITHUB_RUN_ID}-attempt-${GITHUB_RUN_ATTEMPT}-macos.log.gz" || true
+
+      - name: Destroy ephemeral workspace, keychains & credentials
+        if: always()
+        run: |
+          set +x
+          security list-keychains -d user -s login.keychain-db 2>/dev/null || true
+          for kc in "$RUNNER_TEMP"/*.keychain "$RUNNER_TEMP"/*.keychain-db; do
+            [[ -e "$kc" ]] && security delete-keychain "$kc" 2>/dev/null || rm -f "$kc" || true
+          done
+          rm -f "$HOME/.cos.yaml" || true
+          rm -rf "$HOME/.ssh" || true
+          if [[ -n "${GITHUB_WORKSPACE:-}" && -d "$GITHUB_WORKSPACE" ]]; then
+            find "$GITHUB_WORKSPACE" -maxdepth 4 \( -name "*.jks" -o -name "*.p12" \) -delete 2>/dev/null || true
+            rm -rf "${GITHUB_WORKSPACE:?}/"* "${GITHUB_WORKSPACE:?}"/.[!.]* 2>/dev/null || true
+          fi
+          if [[ -n "${RUNNER_TEMP:-}" && -d "$RUNNER_TEMP" ]]; then
+            find "$RUNNER_TEMP" -maxdepth 5 -name "meta.jks" -delete 2>/dev/null || true
+            rm -rf "${RUNNER_TEMP:?}/"* "${RUNNER_TEMP:?}"/.[!.]* 2>/dev/null || true
+          fi
+          echo "[CLEANUP] sanitized macOS runner state"
+
+  build-windows:
+    name: isolated-desktop-windows
+    runs-on: windows-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.fork == false &&
+      runner.debug == '' &&
+      (inputs.platform == 'windows' || inputs.platform == 'all')
+    environment:
+      name: production-signing
+    timeout-minutes: 45
+    steps:
+      - name: Enforce security guardrails
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_REF: ${{ github.ref }}
+          IS_FORK: ${{ github.event.repository.fork }}
+          RUNNER_DBG: ${{ runner.debug }}
+        run: |
+          set +x
+          set -euo pipefail
+          [[ "$EVENT_NAME" == "workflow_dispatch" ]]
+          [[ "$TARGET_REF" == "refs/heads/main" ]]
+          [[ "$IS_FORK" == "false" ]]
+          [[ -z "$RUNNER_DBG" && "${ACTIONS_STEP_DEBUG:-}" != "true" && "${ACTIONS_RUNNER_DEBUG:-}" != "true" ]]
+          echo "[GUARD] verified (ref=main, fork=false, debug=off)"
+
+      - name: Checkout public orchestration scripts
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Stage orchestration toolkit
+        shell: bash
+        run: |
+          set +x
+          mkdir -p "$RUNNER_TEMP/ci-toolkit"
+          cp -R scripts "$RUNNER_TEMP/ci-toolkit/"
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Hydrate ephemeral workspace
+        shell: bash
+        env:
+          DISPATCH_PAYLOAD: ${{ inputs.payload_enc }}
+          DISPATCH_PAYLOAD_KEY: ${{ secrets.DISPATCH_PAYLOAD_KEY }}
+        run: |
+          set +x
+          bash "$RUNNER_TEMP/ci-toolkit/scripts/run_isolated.sh" hydrate_workspace -- \
+            python3 "$RUNNER_TEMP/ci-toolkit/scripts/hydrate_workspace.py"
+
+      - name: Build & push Windows installer to private COS
+        shell: bash
+        env:
+          SYNCDO_BLE_PRODUCT_SECRETS_B64: ${{ secrets.SYNCDO_BLE_PRODUCT_SECRETS_B64 }}
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          COS_PUBLIC_BASE_URL: ${{ secrets.COS_PUBLIC_BASE_URL }}
+          WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+        run: |
+          set +x
+          bash "$RUNNER_TEMP/ci-toolkit/scripts/run_isolated.sh" execute_windows_build -- bash -c '
+            set +x
+            set -euo pipefail
+            source "$RUNNER_TEMP/work/runtime.env"
+
+            if [[ -f "$RUNNER_TEMP/work/runtime_cos.json" ]]; then
+              export COS_SECRET_ID="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_id\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_SECRET_KEY="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_key\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_SESSION_TOKEN="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(\"session_token\",\"\"))" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_BUCKET="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"bucket\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_REGION="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"region\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+            fi
+            export COS_BUCKET="${COS_BUCKET#cos://}"
+            [[ -n "${COS_PREFIX_OVERRIDE:-}" ]] && export COS_PREFIX="$COS_PREFIX_OVERRIDE"
+
+            if [[ -n "${SYNCDO_BLE_PRODUCT_SECRETS_B64:-}" ]]; then
+              printf "%s" "$SYNCDO_BLE_PRODUCT_SECRETS_B64" | base64 --decode > "$RUNNER_TEMP/ble-secrets.json"
+              export SYNCDO_BLE_PRODUCT_SECRETS_FILE="$RUNNER_TEMP/ble-secrets.json"
+            fi
+
+            cd "$HYDRATED_REPO_DIR"
+            npm ci
+            npm run lint
+            npm test
+            bash scripts/build-and-upload-cos.sh win
+          '
+
+      - name: Upload redacted private build log to private COS
+        if: always()
+        shell: bash
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          CI_RUNTIME_COS_JSON: ${{ runner.temp }}/work/runtime_cos.json
+        run: |
+          set +x
+          RUN_DATE="$(date -u +%Y-%m-%d)"
+          python3 "$RUNNER_TEMP/ci-toolkit/scripts/upload_cos.py" \
+            --quiet-public \
+            --prefix "ci-logs/desktop/${RUN_DATE}" \
+            --gzip-log "$RUNNER_TEMP/private.log" \
+            --remote-name "run-${GITHUB_RUN_ID}-attempt-${GITHUB_RUN_ATTEMPT}-windows.log.gz" || true
+
+      - name: Destroy ephemeral workspace & credentials
+        if: always()
+        shell: bash
+        run: |
+          set +x
+          rm -f "$HOME/.cos.yaml" || true
+          rm -rf "$HOME/.ssh" || true
+          rm -f "$RUNNER_TEMP/meta.jks" || true
+          if [[ -n "${GITHUB_WORKSPACE:-}" && -d "$GITHUB_WORKSPACE" ]]; then
+            rm -rf "${GITHUB_WORKSPACE:?}/"* 2>/dev/null || true
+          fi
+          if [[ -n "${RUNNER_TEMP:-}" && -d "$RUNNER_TEMP" ]]; then
+            rm -rf "${RUNNER_TEMP:?}/"* 2>/dev/null || true
+          fi
+          echo "[CLEANUP] sanitized Windows runner state"

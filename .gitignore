@@ -1,0 +1,41 @@
+# Local secrets, profiles & runtime artifacts (NEVER commit)
+.env
+.env.*
+*.local.json
+*.local.yaml
+*.local.yml
+.ci-dispatch*.json
+.cos.yaml
+
+# Keys, certificates & signing profiles
+*.jks
+*.keystore
+*.p8
+*.p12
+*.pfx
+*.pem
+*.key
+*.cer
+*.crt
+*.der
+*.mobileprovision
+*.provisionprofile
+
+# Build outputs & archives
+*.apk
+*.aab
+*.ipa
+*.dmg
+*.exe
+*.tar.gz
+*.tgz
+*.zip
+*.enc
+*.log
+*.log.gz
+
+# Python / OS caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

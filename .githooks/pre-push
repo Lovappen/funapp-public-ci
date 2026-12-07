@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+echo "[pre-push] Running mandatory public CI anti-leak audit..."
+python3 "$REPO_ROOT/check_no_leaks.py" --root "$REPO_ROOT"
