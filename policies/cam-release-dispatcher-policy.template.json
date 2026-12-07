@@ -1,0 +1,112 @@
+{
+  "version": "2.0",
+  "statement": [
+    {
+      "sid": "AllowIssueShortLivedFederationToken",
+      "effect": "allow",
+      "action": [
+        "name/sts:GetFederationToken"
+      ],
+      "resource": [
+        "*"
+      ]
+    },
+    {
+      "sid": "AllowListScopedPrefixesOnly",
+      "effect": "allow",
+      "action": [
+        "name/cos:GetBucket"
+      ],
+      "resource": [
+        "qcs::cos:<REGION>:uid/<APPID>:<BUCKET_WITH_APPID>/*"
+      ],
+      "condition": {
+        "string_like": {
+          "cos:prefix": [
+            "ci-logs/*",
+            "ci-snapshots/*",
+            "pc/*",
+            "<MOBILE_DIST_PREFIX>/*"
+          ]
+        }
+      }
+    },
+    {
+      "sid": "AllowReadPrivateCiLogs",
+      "effect": "allow",
+      "action": [
+        "name/cos:GetObject",
+        "name/cos:HeadObject"
+      ],
+      "resource": [
+        "qcs::cos:<REGION>:uid/<APPID>:<BUCKET_WITH_APPID>/ci-logs/*"
+      ]
+    },
+    {
+      "sid": "AllowCiLogUploadViaStsIntersection",
+      "effect": "allow",
+      "action": [
+        "name/cos:PutObject",
+        "name/cos:InitiateMultipartUpload",
+        "name/cos:UploadPart",
+        "name/cos:CompleteMultipartUpload",
+        "name/cos:AbortMultipartUpload",
+        "name/cos:ListParts"
+      ],
+      "resource": [
+        "qcs::cos:<REGION>:uid/<APPID>:<BUCKET_WITH_APPID>/ci-logs/*"
+      ]
+    },
+    {
+      "sid": "AllowEphemeralEncryptedSourceSnapshots",
+      "effect": "allow",
+      "action": [
+        "name/cos:PutObject",
+        "name/cos:GetObject",
+        "name/cos:HeadObject",
+        "name/cos:InitiateMultipartUpload",
+        "name/cos:UploadPart",
+        "name/cos:CompleteMultipartUpload",
+        "name/cos:AbortMultipartUpload",
+        "name/cos:ListParts"
+      ],
+      "resource": [
+        "qcs::cos:<REGION>:uid/<APPID>:<BUCKET_WITH_APPID>/ci-snapshots/*"
+      ]
+    },
+    {
+      "sid": "AllowArtifactPublishViaStsIntersection",
+      "effect": "allow",
+      "action": [
+        "name/cos:PutObject",
+        "name/cos:GetObject",
+        "name/cos:HeadObject",
+        "name/cos:DeleteObject",
+        "name/cos:InitiateMultipartUpload",
+        "name/cos:UploadPart",
+        "name/cos:CompleteMultipartUpload",
+        "name/cos:AbortMultipartUpload",
+        "name/cos:ListParts"
+      ],
+      "resource": [
+        "qcs::cos:<REGION>:uid/<APPID>:<BUCKET_WITH_APPID>/pc/*",
+        "qcs::cos:<REGION>:uid/<APPID>:<BUCKET_WITH_APPID>/<MOBILE_DIST_PREFIX>/*"
+      ]
+    },
+    {
+      "sid": "ExplicitlyDenyBucketGovernanceAndAclMutation",
+      "effect": "deny",
+      "action": [
+        "name/cos:DeleteBucket",
+        "name/cos:PutBucket*",
+        "name/cos:PutObjectACL",
+        "name/cos:DeleteBucketPolicy",
+        "name/cos:DeleteBucketReplication",
+        "name/cos:DeleteBucketWebsite"
+      ],
+      "resource": [
+        "*"
+      ]
+    }
+  ]
+}

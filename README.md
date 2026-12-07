@@ -38,6 +38,8 @@ Zero-source-storage, zero-GitHub-credential, redacted-stdout build orchestration
 - `.github/workflows/build-syncdo.yml` — Isolated desktop Electron (macOS + Windows) workflow
 - `dispatch.py` — Local manifest builder, 5-min URL presigner, COS STS issuer, and encrypted dispatcher
 - `fetch_private_log.py` — Local helper to locate, download, decompress, and filter `private.log.gz` from private COS by `run_id`
+- `policies/cam-release-dispatcher-policy.template.json` — Parameterized Tencent Cloud CAM v2.0 least-privilege sub-account policy template
+- `scripts/render_cam_policy.py` — Local renderer producing ready-to-bind CAM JSON policies (`dispatcher` & `log-reader` modes)
 - `scripts/run_isolated.sh` — Stage wrapper enforcing `set +x` and `$RUNNER_TEMP/private.log` redirection
 - `scripts/crypto_envelope.py` — Zero-dependency Encrypt-then-MAC (`AES-256-CBC` + `HMAC-SHA256`) envelope
 - `scripts/hydrate_workspace.py` — Runner-side workspace unpacker & local `path:` dependency rewriter
@@ -53,6 +55,16 @@ Enable the mandatory Git pre-push hook once after cloning:
 ```bash
 git config core.hooksPath .githooks
 python3 check_no_leaks.py
+```
+
+Render the least-privilege Tencent Cloud CAM sub-account policy locally (outside repo):
+
+```bash
+python3 scripts/render_cam_policy.py \
+  --bucket <bucket-name-with-appid> \
+  --region ap-guangzhou \
+  --source-dir /path/to/private/mobile-repo \
+  --out /tmp/cam-dispatcher-policy.json
 ```
 
 Dry-run local dependency & payload verification (offline, zero network calls):
