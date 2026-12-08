@@ -27,7 +27,8 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       github.event.repository.fork == false &&
-      runner.debug == '' &&
+      vars.ACTIONS_STEP_DEBUG != 'true' &&
+      vars.ACTIONS_RUNNER_DEBUG != 'true' &&
       (inputs.platform == 'macos' || inputs.platform == 'all')
     environment:
       name: production-signing
@@ -45,7 +46,7 @@ jobs:
           [[ "$EVENT_NAME" == "workflow_dispatch" ]]
           [[ "$TARGET_REF" == "refs/heads/main" ]]
           [[ "$IS_FORK" == "false" ]]
-          [[ -z "$RUNNER_DBG" && "${ACTIONS_STEP_DEBUG:-}" != "true" && "${ACTIONS_RUNNER_DEBUG:-}" != "true" ]]
+          [[ -z "${RUNNER_DBG:-}" && -z "${RUNNER_DEBUG:-}" && "${ACTIONS_STEP_DEBUG:-}" != "true" && "${ACTIONS_RUNNER_DEBUG:-}" != "true" ]]
           echo "[GUARD] verified (ref=main, fork=false, debug=off)"
 
       - name: Checkout public orchestration scripts
@@ -62,6 +63,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ci-toolkit"
           cp -R scripts "$RUNNER_TEMP/ci-toolkit/"
           chmod +x "$RUNNER_TEMP/ci-toolkit/scripts/"*.sh "$RUNNER_TEMP/ci-toolkit/scripts/"*.py
+          rm -rf .git
 
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -184,7 +186,8 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       github.event.repository.fork == false &&
-      runner.debug == '' &&
+      vars.ACTIONS_STEP_DEBUG != 'true' &&
+      vars.ACTIONS_RUNNER_DEBUG != 'true' &&
       (inputs.platform == 'windows' || inputs.platform == 'all')
     environment:
       name: production-signing
@@ -203,7 +206,7 @@ jobs:
           [[ "$EVENT_NAME" == "workflow_dispatch" ]]
           [[ "$TARGET_REF" == "refs/heads/main" ]]
           [[ "$IS_FORK" == "false" ]]
-          [[ -z "$RUNNER_DBG" && "${ACTIONS_STEP_DEBUG:-}" != "true" && "${ACTIONS_RUNNER_DEBUG:-}" != "true" ]]
+          [[ -z "${RUNNER_DBG:-}" && -z "${RUNNER_DEBUG:-}" && "${ACTIONS_STEP_DEBUG:-}" != "true" && "${ACTIONS_RUNNER_DEBUG:-}" != "true" ]]
           echo "[GUARD] verified (ref=main, fork=false, debug=off)"
 
       - name: Checkout public orchestration scripts
@@ -217,8 +220,15 @@ jobs:
         shell: bash
         run: |
           set +x
+          umask 077
           mkdir -p "$RUNNER_TEMP/ci-toolkit"
           cp -R scripts "$RUNNER_TEMP/ci-toolkit/"
+          rm -rf .git
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -232,8 +242,9 @@ jobs:
           DISPATCH_PAYLOAD_KEY: ${{ secrets.DISPATCH_PAYLOAD_KEY }}
         run: |
           set +x
+          PY_BIN="$(command -v python3 || command -v python)"
           bash "$RUNNER_TEMP/ci-toolkit/scripts/run_isolated.sh" hydrate_workspace -- \
-            python3 "$RUNNER_TEMP/ci-toolkit/scripts/hydrate_workspace.py"
+            "$PY_BIN" "$RUNNER_TEMP/ci-toolkit/scripts/hydrate_workspace.py"
 
       - name: Build & push Windows installer to private COS
         shell: bash
@@ -251,13 +262,14 @@ jobs:
             set +x
             set -euo pipefail
             source "$RUNNER_TEMP/work/runtime.env"
+            PY_BIN="$(command -v python3 || command -v python)"
 
             if [[ -f "$RUNNER_TEMP/work/runtime_cos.json" ]]; then
-              export COS_SECRET_ID="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_id\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
-              export COS_SECRET_KEY="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_key\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
-              export COS_SESSION_TOKEN="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(\"session_token\",\"\"))" "$RUNNER_TEMP/work/runtime_cos.json")"
-              export COS_BUCKET="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"bucket\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
-              export COS_REGION="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"region\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_SECRET_ID="$("$PY_BIN" -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_id\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_SECRET_KEY="$("$PY_BIN" -c "import json,sys; print(json.load(open(sys.argv[1]))[\"secret_key\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_SESSION_TOKEN="$("$PY_BIN" -c "import json,sys; print(json.load(open(sys.argv[1])).get(\"session_token\",\"\"))" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_BUCKET="$("$PY_BIN" -c "import json,sys; print(json.load(open(sys.argv[1]))[\"bucket\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
+              export COS_REGION="$("$PY_BIN" -c "import json,sys; print(json.load(open(sys.argv[1]))[\"region\"])" "$RUNNER_TEMP/work/runtime_cos.json")"
             fi
             export COS_BUCKET="${COS_BUCKET#cos://}"
             [[ -n "${COS_PREFIX_OVERRIDE:-}" ]] && export COS_PREFIX="$COS_PREFIX_OVERRIDE"
@@ -285,8 +297,9 @@ jobs:
           CI_RUNTIME_COS_JSON: ${{ runner.temp }}/work/runtime_cos.json
         run: |
           set +x
+          PY_BIN="$(command -v python3 || command -v python)"
           RUN_DATE="$(date -u +%Y-%m-%d)"
-          python3 "$RUNNER_TEMP/ci-toolkit/scripts/upload_cos.py" \
+          "$PY_BIN" "$RUNNER_TEMP/ci-toolkit/scripts/upload_cos.py" \
             --quiet-public \
             --prefix "ci-logs/desktop/${RUN_DATE}" \
             --gzip-log "$RUNNER_TEMP/private.log" \

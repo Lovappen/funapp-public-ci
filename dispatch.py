@@ -555,7 +555,7 @@ def main() -> int:
         choices=["android", "ios", "macos", "windows", "all"],
     )
     parser.add_argument("--lane", default="", help="Fastlane lane name (required for funapp)")
-    parser.add_argument("--runner-os", default="macos-26", choices=["macos-26", "ubuntu-latest"])
+    parser.add_argument("--runner-os", default="macos-26", choices=["macos-26", "ubuntu-latest", "xcode-27"])
     parser.add_argument("--source-mode", default="presigned", choices=["presigned", "cos-snapshot"])
     parser.add_argument("--payload-ttl", type=int, default=900, help="Envelope anti-replay TTL (s)")
     parser.add_argument("--presign-ttl", type=int, default=3600, help="COS snapshot URL TTL (s)")
@@ -732,6 +732,49 @@ def main() -> int:
             )
         except Exception:
             if asset.get("neutralize_script") and args.platform == "android":
+                manifest["release_assets"].append({"neutralize_only": True, "neutralize_script": asset["neutralize_script"]})
+                continue
+            local_dest = (source_dir / asset.get("dest_dir", "")).resolve() if asset.get("dest_dir") else None
+            if (
+                local_dest
+                and local_dest.is_dir()
+                and any(local_dest.iterdir())
+                and all(os.environ.get(k) for k in ("COS_BUCKET", "COS_REGION", "COS_SECRET_ID", "COS_SECRET_KEY"))
+            ):
+                one_time_key = secrets.token_urlsafe(32)
+                with tempfile.TemporaryDirectory(prefix="ci-asset-") as atmp:
+                    raw_tar = Path(atmp) / "local-asset.tar.gz"
+                    enc_tar = Path(atmp) / "local-asset.tar.gz.enc"
+                    with tarfile.open(raw_tar, "w:gz") as tf:
+                        for child in sorted(local_dest.iterdir()):
+                            tf.add(child, arcname=child.name)
+                    asset_sha = encrypt_file(raw_tar, enc_tar, one_time_key)
+                    obj_key = f"ci-snapshots/asset-{int(time.time())}-{secrets.token_hex(6)}.tar.gz.enc"
+                    CosHttpClient(
+                        bucket=os.environ["COS_BUCKET"],
+                        region=os.environ["COS_REGION"],
+                        secret_id=os.environ["COS_SECRET_ID"],
+                        secret_key=os.environ["COS_SECRET_KEY"],
+                    ).upload_file(enc_tar, obj_key)
+                    cos_url = generate_presigned_get_url(
+                        bucket=os.environ["COS_BUCKET"].replace("cos://", "").strip("/"),
+                        region=os.environ["COS_REGION"],
+                        object_key=obj_key,
+                        secret_id=os.environ["COS_SECRET_ID"],
+                        secret_key=os.environ["COS_SECRET_KEY"],
+                        ttl_seconds=args.presign_ttl,
+                    )
+                manifest["release_assets"].append(
+                    {
+                        "encrypted_cos_asset": True,
+                        "asset_name": "local-asset.tar.gz",
+                        "dest_dir": asset["dest_dir"],
+                        "neutralize_script": asset["neutralize_script"],
+                        "presigned_url": cos_url,
+                        "enc_key": one_time_key,
+                        "sha256": asset_sha,
+                    }
+                )
                 continue
             raise
 

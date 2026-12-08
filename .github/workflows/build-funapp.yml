@@ -19,6 +19,7 @@ name: build-funapp
         options:
           - "macos-26"
           - "ubuntu-latest"
+          - "xcode-27"
       payload_enc:
         description: "Authenticated encrypted dispatch manifest from dispatch.py"
         required: true
@@ -29,12 +30,13 @@ permissions: {}
 jobs:
   build:
     name: isolated-mobile-build
-    runs-on: ${{ inputs.platform == 'ios' && 'macos-26' || inputs.runner_os || 'macos-26' }}
+    runs-on: ${{ inputs.platform == 'ios' && (inputs.runner_os == 'xcode-27' && 'xcode-27' || 'macos-26') || inputs.runner_os || 'macos-26' }}
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       github.event.repository.fork == false &&
-      runner.debug == ''
+      vars.ACTIONS_STEP_DEBUG != 'true' &&
+      vars.ACTIONS_RUNNER_DEBUG != 'true'
     environment:
       name: production-signing
     timeout-minutes: 60
@@ -44,14 +46,14 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           TARGET_REF: ${{ github.ref }}
           IS_FORK: ${{ github.event.repository.fork }}
-          RUNNER_DBG: ${{ github.event_name != '' && runner.debug || '' }}
+          RUNNER_DBG: ${{ runner.debug }}
         run: |
           set +x
           set -euo pipefail
           [[ "$EVENT_NAME" == "workflow_dispatch" ]]
           [[ "$TARGET_REF" == "refs/heads/main" ]]
           [[ "$IS_FORK" == "false" ]]
-          [[ -z "${RUNNER_DEBUG:-}" && "${ACTIONS_STEP_DEBUG:-}" != "true" && "${ACTIONS_RUNNER_DEBUG:-}" != "true" ]]
+          [[ -z "${RUNNER_DBG:-}" && -z "${RUNNER_DEBUG:-}" && "${ACTIONS_STEP_DEBUG:-}" != "true" && "${ACTIONS_RUNNER_DEBUG:-}" != "true" ]]
           echo "[GUARD] verified (ref=main, fork=false, debug=off)"
 
       - name: Checkout public orchestration scripts
@@ -69,12 +71,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ci-toolkit"
           cp -R scripts "$RUNNER_TEMP/ci-toolkit/"
           chmod +x "$RUNNER_TEMP/ci-toolkit/scripts/"*.sh "$RUNNER_TEMP/ci-toolkit/scripts/"*.py "$RUNNER_TEMP/ci-toolkit/scripts/coscli"
+          rm -rf .git
 
       - name: Set up Xcode (iOS)
         if: ${{ inputs.platform == 'ios' }}
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: "26.0"
+          xcode-version: "latest-stable"
 
       - name: Set up JDK 17 (Android)
         if: ${{ inputs.platform == 'android' }}

@@ -261,21 +261,35 @@ def _rewrite_pubspecs_and_locks(
 
 def _stage_release_assets(repo_dir: Path, downloads_dir: Path, assets: list[dict[str, Any]]) -> None:
     for idx, asset in enumerate(assets):
+        if asset.get("neutralize_only"):
+            sp = (repo_dir / asset.get("neutralize_script", "")).resolve()
+            if sp.is_file() and repo_dir.resolve() in sp.parents:
+                sp.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                sp.chmod(0o755)
+            continue
         url = asset["presigned_url"]
         name = Path(asset.get("asset_name", f"asset-{idx}.zip")).name
-        archive_path = downloads_dir / f"rel-{idx}-{name}"
-        _download_url(url, archive_path)
-
         dest_rel = asset.get("dest_dir", "").strip()
         dest_dir = (repo_dir / dest_rel).resolve() if dest_rel else repo_dir.resolve()
         if dest_dir != repo_dir.resolve() and repo_dir.resolve() not in dest_dir.parents:
             raise RuntimeError(f"Invalid release asset destination: {dest_rel}")
 
-        if name.endswith(".zip"):
-            _safe_extract_zip(archive_path, dest_dir)
-        else:
+        if asset.get("encrypted_cos_asset"):
+            enc_path = downloads_dir / f"rel-{idx}.tar.gz.enc"
+            archive_path = downloads_dir / f"rel-{idx}.tar.gz"
+            _download_url(url, enc_path)
+            decrypt_file(enc_path, archive_path, asset["enc_key"], expected_sha256=asset.get("sha256", ""))
+            enc_path.unlink(missing_ok=True)
             _safe_extract_tar(archive_path, dest_dir, strip_top_dir=False)
-        archive_path.unlink(missing_ok=True)
+            archive_path.unlink(missing_ok=True)
+        else:
+            archive_path = downloads_dir / f"rel-{idx}-{name}"
+            _download_url(url, archive_path)
+            if name.endswith(".zip"):
+                _safe_extract_zip(archive_path, dest_dir)
+            else:
+                _safe_extract_tar(archive_path, dest_dir, strip_top_dir=False)
+            archive_path.unlink(missing_ok=True)
 
         script_rel = asset.get("neutralize_script", "").strip()
         if script_rel:
@@ -351,6 +365,18 @@ def _stage_match_repo(repo_dir: Path, work_dir: Path, downloads_dir: Path, match
 
 
 def _sanitize_cloud_fastfile_and_gradle(repo_dir: Path) -> None:
+    ndk_re = re.compile(r"""ndkPath\s*=?\s*["'][^"']*PlaybackEngines/AndroidPlayer/NDK["']""")
+    for dp, dns, fns in os.walk(repo_dir, followlinks=False):
+        dns[:] = [d for d in dns if d not in (".git", ".dart_tool", "Pods")]
+        for fn in fns:
+            if fn.endswith((".gradle", ".gradle.kts")):
+                gp = Path(dp) / fn
+                gt = gp.read_text(encoding="utf-8", errors="ignore")
+                if "PlaybackEngines/AndroidPlayer/NDK" in gt:
+                    gp.write_text(
+                        ndk_re.sub('ndkPath System.getenv("ANDROID_NDK_HOME") ?: ""', gt),
+                        encoding="utf-8",
+                    )
     fastfile = repo_dir / "fastlane" / "Fastfile"
     if fastfile.is_file():
         txt = fastfile.read_text(encoding="utf-8", errors="ignore")
@@ -376,6 +402,24 @@ def _sanitize_cloud_fastfile_and_gradle(repo_dir: Path) -> None:
                 'Scheme="https",\n        Token=os.environ.get("COS_SESSION_TOKEN") or None,',
             )
             cos_uploader.write_text(txt, encoding="utf-8")
+
+    syncdo_build_sh = repo_dir / "scripts" / "build-and-upload-cos.sh"
+    if syncdo_build_sh.is_file():
+        stxt = syncdo_build_sh.read_text(encoding="utf-8", errors="ignore")
+        stxt = stxt.replace(
+            'python3 -m venv "$venv_dir"',
+            '"$(command -v python3 || command -v python)" -m venv "$venv_dir"',
+        )
+        stxt = stxt.replace(
+            'source "$venv_dir/bin/activate"',
+            'if [[ -f "$venv_dir/bin/activate" ]]; then source "$venv_dir/bin/activate"; else source "$venv_dir/Scripts/activate"; fi',
+        )
+        if "compute_sha256" not in stxt:
+            stxt = stxt.replace(
+                "shasum -a 256",
+                "(command -v shasum >/dev/null 2>&1 && shasum -a 256 || sha256sum)",
+            )
+        syncdo_build_sh.write_text(stxt, encoding="utf-8")
 
 
 def main() -> int:

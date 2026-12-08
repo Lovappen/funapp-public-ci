@@ -237,11 +237,24 @@ def _audit_workflow_yaml(rel_path: str, content: str) -> list[str]:
         end_pos = job_starts[idx + 1].start() if idx + 1 < len(job_starts) else len(jobs_body)
         job_block = jobs_body[start_pos:end_pos]
 
+        job_if_m = re.search(
+            r"^\s{4}if:\s*(?:>[-+]?\s*\n((?:\s{6}.*\n)+)|([^\n]+)\n)",
+            job_block,
+            re.M,
+        )
+        if job_if_m:
+            job_if_expr = (job_if_m.group(1) or job_if_m.group(2) or "").strip()
+            for invalid_ctx in ("runner.", "steps.", "secrets.", "env."):
+                if invalid_ctx in job_if_expr:
+                    errors.append(
+                        f"{rel_path} (job={job_id}): [invalid_job_if_context] `{invalid_ctx}` is invalid in job-level `if:`"
+                    )
+
         for required_guard, label in [
             ("github.event_name == 'workflow_dispatch'", "event_name_guard"),
             ("github.ref == 'refs/heads/main'", "main_ref_guard"),
             ("github.event.repository.fork == false", "no_fork_guard"),
-            ("runner.debug == ''", "no_runner_debug_guard"),
+            ("runner.debug", "no_runner_debug_guard"),
         ]:
             if required_guard not in job_block:
                 errors.append(f"{rel_path} (job={job_id}): [missing_{label}] missing `{required_guard}`")
