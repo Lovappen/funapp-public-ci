@@ -381,8 +381,8 @@ def _sanitize_cloud_fastfile_and_gradle(repo_dir: Path) -> None:
     if fastfile.is_file():
         txt = fastfile.read_text(encoding="utf-8", errors="ignore")
         txt = txt.replace(
-            '"cd .. && ./distribute/publish-internal.sh"',
-            '(ENV["COS_BUCKET"].to_s.empty? ? "cd .. && ./distribute/publish-internal.sh" : "cd .. && ./distribute/publish.sh")',
+            'cmd = "cd .. && ./distribute/publish-internal.sh"',
+            'cmd = (ENV["COS_BUCKET"].to_s.empty? ? "cd .. && ./distribute/publish-internal.sh" : "cd .. && ./distribute/publish.sh") +',
         )
         txt = re.sub(
             r'DEV_KEY\s*=\s*"[0-9a-fA-F-]{20,}"',
