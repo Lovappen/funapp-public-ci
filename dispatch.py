@@ -841,7 +841,19 @@ def main() -> int:
         cmd.extend(["-f", f"runner_os={args.runner_os}"])
 
     dispatch_epoch = int(time.time()) - 5
-    subprocess.run(cmd, check=True)
+    for attempt in range(1, 4):
+        try:
+            subprocess.run(cmd, check=True)
+            break
+        except subprocess.CalledProcessError as exc:
+            if attempt >= 3:
+                raise
+            wait_s = attempt * 3
+            print(
+                f"GitHub workflow dispatch returned exit {exc.returncode} (attempt {attempt}/3); retrying in {wait_s}s...",
+                file=sys.stderr,
+            )
+            time.sleep(wait_s)
 
     approved_url = ""
     if not args.no_auto_approve:
