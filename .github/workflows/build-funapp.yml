@@ -212,7 +212,16 @@ jobs:
             export PATH="$RUNNER_TEMP/ci-toolkit/scripts:$HOME/.pub-cache/bin:$PATH"
             export FVM_BIN="$HOME/.pub-cache/bin/fvm"
             export CI=true
-            export BUILD_FOR_IOS="$([[ "$PLATFORM" == "ios" ]] && echo 1 || echo "")"
+            if [[ "$PLATFORM" == "ios" ]]; then
+              export BUILD_FOR_IOS=1
+              if [[ -d "/opt/homebrew/opt/openssl@3" ]]; then
+                export BUNDLE_BUILD__OPENSSL="--with-openssl-dir=/opt/homebrew/opt/openssl@3"
+              elif [[ -d "/usr/local/opt/openssl@3" ]]; then
+                export BUNDLE_BUILD__OPENSSL="--with-openssl-dir=/usr/local/opt/openssl@3"
+              fi
+            else
+              unset BUILD_FOR_IOS
+            fi
             sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
             if [[ -d "$sdk_root/ndk/23.1.7779620" ]]; then
               export ANDROID_NDK_HOME="$sdk_root/ndk/23.1.7779620"
@@ -230,9 +239,14 @@ jobs:
             fi
 
             cd "$HYDRATED_REPO_DIR"
-            gem install bundler:2.7.2 --no-document
-            bundle _2.7.2_ install --jobs 4 --retry 3
-            bundle _2.7.2_ exec fastlane "$PLATFORM" "$TARGET_LANE"
+            if [[ -f Gemfile.lock ]] && grep -q "2.7.2" Gemfile.lock; then
+              gem install bundler:2.7.2 --no-document
+              bundle _2.7.2_ install --jobs 4 --retry 3
+              bundle _2.7.2_ exec fastlane "$PLATFORM" "$TARGET_LANE"
+            else
+              bundle install --jobs 4 --retry 3
+              bundle exec fastlane "$PLATFORM" "$TARGET_LANE"
+            fi
           '
 
       - name: Upload redacted private build log to private COS
