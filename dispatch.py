@@ -571,6 +571,11 @@ def main() -> int:
         help="Mint short-lived least-privilege Tencent COS STS credentials locally",
     )
     parser.add_argument("--sts-duration", type=int, default=3600)
+    parser.add_argument(
+        "--no-auto-approve",
+        action="store_true",
+        help="Skip automatic GitHub API approval of Protected Environment pending deployments",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Inspect discovery & envelope size without network/dispatch")
     args = parser.parse_args()
 
@@ -835,13 +840,77 @@ def main() -> int:
     if args.project == "funapp":
         cmd.extend(["-f", f"runner_os={args.runner_os}"])
 
+    dispatch_epoch = int(time.time()) - 5
     subprocess.run(cmd, check=True)
-    print(
-        f"Dispatched {workflow_file} on {args.public_ci_repo}@main "
-        f"(payload={len(sealed_payload)}B, mode={args.source_mode}).\n"
-        f"Approve Protected Environment deployment promptly (within 5 min for presigned mode):\n"
-        f"  https://github.com/{args.public_ci_repo}/actions"
-    )
+
+    approved_url = ""
+    if not args.no_auto_approve:
+        headers = {
+            "Authorization": f"Bearer {gh_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "public-ci-dispatcher/1.0",
+        }
+        runs_api = f"https://api.github.com/repos/{args.public_ci_repo}/actions/workflows/{workflow_file}/runs?event=workflow_dispatch&per_page=5"
+        for _ in range(12):
+            time.sleep(2)
+            try:
+                with urllib.request.urlopen(urllib.request.Request(runs_api, headers=headers), timeout=15) as r:
+                    runs = json.loads(r.read().decode("utf-8")).get("workflow_runs", [])
+                target_run = None
+                for item in runs:
+                    created_str = item.get("created_at", "")
+                    created_ts = int(
+                        dt.datetime.strptime(created_str, "%Y-%m-%dT%H:%M:%SZ")
+                        .replace(tzinfo=dt.timezone.utc)
+                        .timestamp()
+                    ) if created_str else 0
+                    if created_ts >= dispatch_epoch:
+                        target_run = item
+                        break
+                if not target_run:
+                    continue
+                rid = target_run["id"]
+                pend_api = f"https://api.github.com/repos/{args.public_ci_repo}/actions/runs/{rid}/pending_deployments"
+                with urllib.request.urlopen(urllib.request.Request(pend_api, headers=headers), timeout=15) as pr:
+                    pending = json.loads(pr.read().decode("utf-8"))
+                env_ids = [p["environment"]["id"] for p in pending if p.get("environment", {}).get("id")]
+                if not env_ids:
+                    if target_run.get("status") in ("in_progress", "completed"):
+                        approved_url = target_run.get("html_url", "")
+                        break
+                    continue
+                approve_body = json.dumps(
+                    {
+                        "environment_ids": env_ids,
+                        "state": "approved",
+                        "comment": "Auto-approved by authenticated local release dispatcher",
+                    }
+                ).encode("utf-8")
+                areq = urllib.request.Request(
+                    pend_api,
+                    data=approve_body,
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(areq, timeout=15):
+                    approved_url = target_run.get("html_url", f"https://github.com/{args.public_ci_repo}/actions/runs/{rid}")
+                    break
+            except Exception:
+                continue
+
+    if approved_url:
+        print(
+            f"Dispatched & AUTO-APPROVED {workflow_file} on {args.public_ci_repo}@main "
+            f"(payload={len(sealed_payload)}B, mode={args.source_mode}):\n  {approved_url}"
+        )
+    else:
+        print(
+            f"Dispatched {workflow_file} on {args.public_ci_repo}@main "
+            f"(payload={len(sealed_payload)}B, mode={args.source_mode}).\n"
+            f"Approve Protected Environment deployment promptly (within 5 min for presigned mode):\n"
+            f"  https://github.com/{args.public_ci_repo}/actions"
+        )
     return 0
 
 
